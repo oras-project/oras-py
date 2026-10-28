@@ -1,4 +1,5 @@
 from .fileio import (
+    check_digest,
     copyfile,
     extract_targz,
     get_file_hash,
@@ -18,6 +19,7 @@ from .fileio import (
     workdir,
     write_file,
     write_json,
+    write_verified_file,
 )
 from .request import (
     append_url_params,

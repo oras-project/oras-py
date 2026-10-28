@@ -2,6 +2,8 @@ __author__ = "Vanessa Sochat"
 __copyright__ = "Copyright The ORAS Authors."
 __license__ = "Apache-2.0"
 
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -136,6 +138,75 @@ def test_pull_cleans_temporary_archive(
     assert not downloads[0].parent.exists()
     # Only the caller's implicit output directory should survive the pull.
     assert len(list(temporary_root.iterdir())) == int(use_default_outdir)
+
+
+@pytest.mark.parametrize("served", [b"blob contents", b"other contents"])
+def test_download_blob_verifies_digest(tmp_path, monkeypatch, served):
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    digest = "sha256:" + hashlib.sha256(b"blob contents").hexdigest()
+    response = requests.Response()
+    response.status_code = 200
+    response.raw = io.BytesIO(served)
+    monkeypatch.setattr(client, "get_blob", lambda *args, **kwargs: response)
+    outfile = tmp_path / "blob"
+    # an unrelated file that only looks like a partial download is left alone
+    neighbour = tmp_path / "blob.partial"
+    neighbour.write_bytes(b"keep")
+
+    if served == b"blob contents":
+        client.download_blob("registry.example/repository:tag", digest, str(outfile))
+        assert outfile.read_bytes() == served
+    else:
+        with pytest.raises(ValueError, match=digest):
+            client.download_blob(
+                "registry.example/repository:tag", digest, str(outfile)
+            )
+        assert not outfile.exists()
+    assert neighbour.read_bytes() == b"keep"
+    assert sorted(tmp_path.iterdir()) == sorted(
+        [neighbour] + ([outfile] if outfile.exists() else [])
+    )
+
+
+def test_download_blob_interrupted_keeps_existing_file(tmp_path, monkeypatch):
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    digest = "sha256:" + hashlib.sha256(b"blob contents").hexdigest()
+    response = requests.Response()
+    response.status_code = 200
+    response.raw = io.BytesIO(b"")
+
+    def broken_stream(*args, **kwargs):
+        yield b"blob "
+        raise requests.exceptions.ChunkedEncodingError("connection reset")
+
+    response.iter_content = broken_stream
+    monkeypatch.setattr(client, "get_blob", lambda *args, **kwargs: response)
+    outfile = tmp_path / "blob"
+    outfile.write_bytes(b"blob contents")
+
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        client.download_blob("registry.example/repository:tag", digest, str(outfile))
+    # the earlier download is kept, and nothing else is left behind
+    assert outfile.read_bytes() == b"blob contents"
+    assert list(tmp_path.iterdir()) == [outfile]
+
+
+@pytest.mark.parametrize("served", [{"layers": []}, {"layers": [{}]}])
+def test_get_manifest_verifies_requested_digest(monkeypatch, served):
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    digest = "sha256:" + hashlib.sha256(b'{"layers": []}').hexdigest()
+    response = requests.Response()
+    response.status_code = 200
+    response._content = json.dumps(served).encode()
+    monkeypatch.setattr(client.auth, "load_configs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(client, "do_request", lambda *args, **kwargs: response)
+    target = f"registry.example/repository@{digest}"
+
+    if served == {"layers": []}:
+        assert client.get_manifest(target) == served
+    else:
+        with pytest.raises(ValueError, match=digest):
+            client.get_manifest(target)
 
 
 def test_push_quiet_output_does_not_write_stdout(tmp_path, monkeypatch, capsys):
@@ -507,7 +578,10 @@ def test_sanitize_path():
         json.JSONDecodeError("Expecting value", "", 0),
     ],
 )
-def test_get_manifest_non_json_response(monkeypatch, decode_error):
+@pytest.mark.parametrize(
+    "reference", [":tag", "@sha256:" + "0" * 64], ids=["tag", "digest"]
+)
+def test_get_manifest_non_json_response(monkeypatch, decode_error, reference):
     """A non-JSON manifest body raises an informative error, not a raw
     JSONDecodeError (#223)."""
     client = oras.provider.Registry(hostname="registry.example", insecure=True)
@@ -521,12 +595,12 @@ def test_get_manifest_non_json_response(monkeypatch, decode_error):
     monkeypatch.setattr(client, "do_request", lambda *args, **kwargs: response)
 
     with pytest.raises(ValueError) as exc:
-        client.get_manifest("registry.example/repository:tag")
+        client.get_manifest(f"registry.example/repository{reference}")
 
     # Not the raw, non-informative JSONDecodeError the user saw (the requests
     # subclass derives from the stdlib one, so this covers both).
     assert not isinstance(exc.value, json.JSONDecodeError)
     message = str(exc.value)
     # Names the request that failed and shows what came back instead.
-    assert "registry.example/v2/repository/manifests/tag" in message
+    assert f"registry.example/v2/repository/manifests/{reference[1:]}" in message
     assert "502 Bad Gateway" in message
