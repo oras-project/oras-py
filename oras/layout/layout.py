@@ -19,7 +19,7 @@ from oras.layout.validation import (
     _validate_oci_layout_file,
 )
 from oras.logger import logger
-from oras.utils.fileio import read_json, write_json
+from oras.utils.fileio import check_digest, read_json, write_json
 
 if TYPE_CHECKING:
     from oras.provider import Registry
@@ -372,6 +372,7 @@ class Layout:
             provider._check_200_response(response)
 
             sub_bytes = response.content
+            check_digest(sub_bytes, sub_digest)
             sub_data = json.loads(sub_bytes)
             # the Index might have defaulted, so we overwrite with the actual content response
             sub_media_type = sub_data.get("mediaType", "")
@@ -564,6 +565,9 @@ class Layout:
             raise RuntimeError(
                 "Expected to find Docker-Content-Digest header in manifest response."
             )
+        check_digest(manifest_bytes, manifest_digest)
+        if container.digest:
+            check_digest(manifest_bytes, container.digest)
         manifest_data = json.loads(manifest_bytes)
         media_type = manifest_data.get("mediaType", "")
 

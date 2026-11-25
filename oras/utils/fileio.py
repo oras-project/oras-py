@@ -15,8 +15,9 @@ import stat
 import sys
 import tarfile
 import tempfile
+import uuid
 from contextlib import contextmanager
-from typing import Generator, Optional, TextIO, Union
+from typing import Generator, Iterable, Optional, TextIO, Union
 
 
 class PathAndOptionalContent:
@@ -138,6 +139,57 @@ def get_file_hash(path: str, algorithm: str = "sha256") -> str:
         for chunk in iter(lambda: f.read(4096), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def check_digest(content: bytes, digest: str):
+    """
+    Raise a ValueError if content does not match the digest it should have.
+
+    :param content: the content to check
+    :type content: bytes
+    :param digest: the expected digest, e.g. sha256:<hex>
+    :type digest: str
+    """
+    algorithm = digest.split(":", 1)[0]
+    found = f"{algorithm}:{hashlib.new(algorithm, content).hexdigest()}"
+    if found != digest:
+        raise ValueError(f"Content {found} does not match {digest}")
+
+
+def write_verified_file(filename: str, chunks: Iterable[bytes], digest: str) -> str:
+    """
+    Write chunks to a filename only if together they match a digest.
+    Raises a ValueError if they do not.
+
+    The chunks are written to a new file beside the filename and moved into
+    place once they match, so a failed or interrupted write never leaves
+    partial or mismatched content under its name. The filename must be a
+    regular file in a writable directory, not a device or a pipe.
+
+    :param filename: filename to write
+    :type filename: str
+    :param chunks: content to write, in chunks
+    :type chunks: iterable of bytes
+    :param digest: the expected digest, e.g. sha256:<hex>
+    :type digest: str
+    """
+    algorithm = digest.split(":", 1)[0]
+    hasher = hashlib.new(algorithm)
+    partial = os.path.join(os.path.dirname(filename), f".{uuid.uuid4().hex}.partial")
+    try:
+        with open(partial, "wb") as f:
+            for chunk in chunks:
+                if chunk:
+                    hasher.update(chunk)
+                    f.write(chunk)
+        found = f"{algorithm}:{hasher.hexdigest()}"
+        if found != digest:
+            raise ValueError(f"Content {found} does not match {digest}")
+        os.replace(partial, filename)
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+    return filename
 
 
 def mkdir_p(path: str):

@@ -511,10 +511,9 @@ class Registry:
                 oras.utils.mkdir_p(outdir)
             with self.get_blob(container, digest, stream=True) as r:
                 r.raise_for_status()
-                with open(outfile, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
+                oras.utils.write_verified_file(
+                    outfile, r.iter_content(chunk_size=8192), digest
+                )
 
         # Allow an empty layer to fail and return /dev/null
         except Exception as e:
@@ -977,6 +976,8 @@ class Registry:
                 f"{response.headers.get('Content-Type', 'unknown')}). "
                 f"Response body starts with: {response.text[:200]!r}"
             ) from e
+        if container.digest:  # type: ignore
+            oras.utils.check_digest(response.content, container.digest)  # type: ignore
         if validation_schema:
             jsonschema.validate(manifest, schema=validation_schema)
         return manifest
