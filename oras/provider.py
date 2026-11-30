@@ -304,9 +304,6 @@ class Registry:
                 chunk_size=chunk_size,
             )
 
-        # Return the registry's response as is, also for an empty blob. Some
-        # registries (e.g. Amazon ECR) reject zero-byte blobs, and hiding that
-        # only makes the manifest upload fail later with a confusing error.
         return response
 
     @decorator.ensure_container
