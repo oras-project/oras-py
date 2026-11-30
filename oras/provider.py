@@ -304,13 +304,6 @@ class Registry:
                 chunk_size=chunk_size,
             )
 
-        # If we have an empty layer digest and the registry didn't accept, just return dummy successful response
-        if (
-            response.status_code not in [200, 201, 202]
-            and layer["digest"] == oras.defaults.blank_hash
-        ):
-            response = requests.Response()
-            response.status_code = 200
         return response
 
     @decorator.ensure_container

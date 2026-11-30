@@ -530,3 +530,67 @@ def test_get_manifest_non_json_response(monkeypatch, decode_error):
     # Names the request that failed and shows what came back instead.
     assert "registry.example/v2/repository/manifests/tag" in message
     assert "502 Bad Gateway" in message
+
+
+def _rejected_empty_blob_response():
+    """A registry response rejecting a zero-byte blob, as Amazon ECR does."""
+    response = requests.Response()
+    response.status_code = 400
+    response.reason = "Bad Request"
+    response._content = json.dumps(
+        {
+            "errors": [
+                {
+                    "code": "BLOB_UPLOAD_INVALID",
+                    "message": "cannot be completed because it does not have any parts",
+                }
+            ]
+        }
+    ).encode()
+    response.request = requests.Request(
+        "PUT", "https://registry.example/v2/repository/blobs/uploads/1"
+    ).prepare()
+    return response
+
+
+def test_upload_blob_returns_rejected_empty_blob_response(tmp_path, monkeypatch):
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    blob = tmp_path / "empty.txt"
+    blob.write_text("")
+    layer = {"digest": oras.defaults.blank_hash, "size": 0}
+
+    monkeypatch.setattr(client, "blob_exists", lambda *args: False)
+    monkeypatch.setattr(
+        client, "put_upload", lambda *args: _rejected_empty_blob_response()
+    )
+
+    response = client.upload_blob(str(blob), "registry.example/repository:tag", layer)
+
+    assert response.status_code == 400
+
+
+def test_push_empty_file_reports_blob_upload_error(tmp_path, monkeypatch):
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    empty = tmp_path / "empty.txt"
+    empty.write_text("")
+
+    def put_upload(blob, container, layer):
+        # Only the zero-byte layer is rejected; the config blob uploads fine.
+        if layer["digest"] == oras.defaults.blank_hash:
+            return _rejected_empty_blob_response()
+        return Mock(status_code=201)
+
+    monkeypatch.setattr(client.auth, "load_configs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(client, "blob_exists", lambda *args: False)
+    monkeypatch.setattr(client, "put_upload", put_upload)
+    upload_manifest = Mock(return_value=Mock(status_code=201))
+    monkeypatch.setattr(client, "upload_manifest", upload_manifest)
+
+    with pytest.raises(ValueError, match="blobs/uploads"):
+        client.push(
+            files=[str(empty)],
+            target="registry.example/repository:tag",
+            disable_path_validation=True,
+        )
+
+    upload_manifest.assert_not_called()
