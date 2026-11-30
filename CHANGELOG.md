@@ -14,6 +14,7 @@ and **Merged pull requests**. Critical items to know are:
 The versions coincide with releases on pip. Only major versions will be released as tags on Github.
 
 ## [0.0.x](https://github.com/oras-project/oras-py/tree/main) (0.0.x)
+ - report a rejected empty blob upload instead of treating it as a success, so pushes to registries like Amazon ECR fail with the real error, closes issue [269](https://github.com/oras-project/oras-py/issues/269) (0.2.45)
  - raise an informative error instead of a raw `JSONDecodeError` when `get_manifest()` receives a non-JSON response, closes issue [223](https://github.com/oras-project/oras-py/issues/223) (0.2.45)
  - clean up temporary directory archives after push and pull, including failed transfers (0.2.44)
  - make `username` and `password` optional in `login()` so the interactive prompts can be used, hide password entry and reject empty usernames, closes issue [235](https://github.com/oras-project/oras-py/issues/235) (0.2.44)
