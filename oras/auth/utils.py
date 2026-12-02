@@ -70,26 +70,34 @@ class authHeader:
         self.service: Optional[str] = None
         self.realm: Optional[str] = None
         self.scope: Optional[str] = None
-        for key in lookup:
-            if key in ["realm", "service", "scope"]:
-                setattr(self, key, lookup[key])
+        for key, value in lookup.items():
+            key_lower = key.lower()
+            if key_lower in ["realm", "service", "scope"]:
+                setattr(self, key_lower, value)
 
     def __repr__(self):
         return f"authHeader(lookup={{'service': {repr(self.service)}, 'realm': {repr(self.realm)}, 'scope': {repr(self.scope)}}})"
 
 
+_AUTH_PARAM_RE = re.compile(
+    r'([!#$%&\'*+\-.^_`|~0-9A-Za-z]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^,\s]+))'
+)
+
+
 def parse_auth_header(authHeaderRaw: str) -> authHeader:
     """
-    Parse authentication header into pieces
+    Parse authentication header into pieces per RFC 9110 Section 11.2.
 
-    :param username: the user account name
-    :type username: str
-    :param password: the user account password
-    :type password: str
+    :param authHeaderRaw: raw Www-Authenticate header value
+    :type authHeaderRaw: str
     """
-    regex = re.compile('([a-zA-z]+)="(.+?)"')
-    matches = regex.findall(authHeaderRaw)
-    lookup = dict()
-    for match in matches:
-        lookup[match[0]] = match[1]
+    lookup = {}
+    for match in _AUTH_PARAM_RE.finditer(authHeaderRaw):
+        key = match.group(1).lower()
+        quoted = match.group(2)
+        if quoted is not None:
+            value = re.sub(r"\\(.)", r"\1", quoted)
+        else:
+            value = match.group(3)
+        lookup[key] = value
     return authHeader(lookup)

@@ -100,6 +100,10 @@ class TokenAuth(AuthBackend):
         """
         Request an authenticated token and save for later.
         """
+        if not h.realm:
+            logger.debug("Request token: no realm provided, exiting early")
+            return
+
         params = {}
         headers = {}
 
