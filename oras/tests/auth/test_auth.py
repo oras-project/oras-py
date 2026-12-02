@@ -100,3 +100,27 @@ def test_ecr_token_flow(monkeypatch):
 
     # Cache should contain the most recent token for the realm
     assert auth._tokens[realm] == "token2"
+
+
+def test_parse_auth_header_rfc9110():
+    # Empty quoted parameter must not consume subsequent parameters.
+    h1 = auth_utils.parse_auth_header(
+        'Bearer realm="https://auth.example.com/token",scope="",service="registry.example.com"'
+    )
+    assert h1.realm == "https://auth.example.com/token"
+    assert h1.scope == ""
+    assert h1.service == "registry.example.com"
+
+    # Case-insensitive parameter names, unquoted token values, BWS, and query params.
+    h2 = auth_utils.parse_auth_header(
+        'Bearer Realm = "https://auth.example.com/token?service=ignored", Service=registry.example.com, SCOPE="repository:foo:pull"'
+    )
+    assert h2.realm == "https://auth.example.com/token?service=ignored"
+    assert h2.service == "registry.example.com"
+    assert h2.scope == "repository:foo:pull"
+
+
+def test_request_token_missing_realm_does_not_raise():
+    auth = TokenAuth()
+    h = auth_utils.authHeader({"service": "registry.example.com"})
+    assert auth.request_token(h) is None
