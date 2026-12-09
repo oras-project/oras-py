@@ -11,8 +11,38 @@ import requests
 import oras.auth.utils as auth_utils
 import oras.container
 import oras.decorator as decorator
+import oras.defaults
 from oras.logger import logger
 from oras.types import container_type
+
+# The hostnames that name Docker Hub.
+docker_hub_hostnames = (
+    oras.defaults.registry.index_name,
+    oras.defaults.registry.index_hostname,
+    oras.defaults.registry.default_v2_registry["host"],
+)
+
+
+def auth_keys(hostname: str) -> list:
+    """
+    Return the keys that credentials for a registry can be stored under, in
+    the order inline credentials and credHelpers are looked up.
+
+    For Docker Hub these also include docker.io, where oras-py's login stores
+    them, and last the index server URL, where docker login does.
+
+    :param hostname: the registry hostname
+    :type hostname: str
+    """
+    keys = list(oras.utils.iter_localhosts(hostname))
+    if hostname.lower() in docker_hub_hostnames:
+        for key in (
+            oras.defaults.registry.index_name,
+            oras.defaults.registry.index_server,
+        ):
+            if key not in keys:
+                keys.append(key)
+    return keys
 
 
 class AuthBackend:
@@ -53,12 +83,15 @@ class AuthBackend:
             logger.info(f"You are not logged in to {hostname}")
             return
 
-        for host in oras.utils.iter_localhosts(hostname):
-            auths = self._auth_config.get("auths", {})
-            if host in auths:
-                del auths[host]
-                logger.info(f"You have successfully logged out of {hostname}")
-                return
+        auths = self._auth_config.get("auths", {})
+        removed = [host for host in auth_keys(hostname) if host in auths]
+        # An entry without inline auth only points at a credential store.
+        logged_in = any(auths[host].get("auth") for host in removed)
+        for host in removed:
+            del auths[host]
+        if logged_in:
+            logger.info(f"You have successfully logged out of {hostname}")
+            return
         logger.info(f"You are not logged in to {hostname}")
 
     def _logout(self):
@@ -79,17 +112,19 @@ class AuthBackend:
             logger.warning(f"Credential helper '{binary}' not found in PATH")
             return None
         except subprocess.CalledProcessError as exc:
-            logger.warning(
-                f"Credential helper '{binary}' for {stdin!r} failed: "
-                f"{(exc.stderr or exc.stdout).decode().strip()}"
-            )
+            message = (exc.stderr or exc.stdout).decode().strip()
+            # A helper with no credentials for the server is normal, for
+            # example for anonymous pulls, and Docker Hub tries two keys.
+            log = logger.debug if "credentials not found" in message else logger.warning
+            log(f"Credential helper '{binary}' for {stdin!r} failed: {message}")
             return None
         payload = json.loads(proc.stdout)
         return auth_utils.get_basic_auth(payload["Username"], payload["Secret"])
 
     def _load_auth(self, hostname: str) -> bool:
         """
-        Look for and load a named authentication token.
+        Look for and load a named authentication token, inline or from a
+        credHelper. The global credsStore is asked by _load_creds_store_auth.
 
         :param hostname: the registry hostname to look for
         :type hostname: str
@@ -113,17 +148,25 @@ class AuthBackend:
                 self._basic_auth = auth
                 auths[hostname] = {"auth": auth}
                 return True
-        # Check for credsStore:
-        if self._auth_config.get("credsStore"):
-            auth = self._get_auth_from_creds_store(
-                self._auth_config["credsStore"], hostname
-            )
-            if auth is not None:
-                self._basic_auth = auth
-                auths[hostname] = {"auth": auth}
-                return True
-
         return False
+
+    def _load_creds_store_auth(self, hostname: str) -> bool:
+        """
+        Load credentials for a hostname from the global credsStore.
+
+        :param hostname: the registry hostname to look for
+        :type hostname: str
+        """
+        if not self._auth_config.get("credsStore"):
+            return False
+        auth = self._get_auth_from_creds_store(
+            self._auth_config["credsStore"], hostname
+        )
+        if auth is None:
+            return False
+        self._basic_auth = auth
+        self._auth_config.setdefault("auths", {})[hostname] = {"auth": auth}
+        return True
 
     @decorator.ensure_container
     def load_configs(self, container: container_type, configs: Optional[list] = None):
@@ -140,8 +183,17 @@ class AuthBackend:
         """
         if not self._auth_config:
             self._auth_config = auth_utils.load_configs(configs)
-        for registry in oras.utils.iter_localhosts(container.registry):  # type: ignore
-            if self._load_auth(registry):
+        keys = auth_keys(container.registry)  # type: ignore
+        # Credentials set up for a key, inline or with a credHelper, come
+        # before the global credsStore, as in Docker.
+        for key in keys:
+            if self._load_auth(key):
+                return
+        # docker login stores Docker Hub credentials in a credsStore only
+        # under the index server URL, so ask for that first.
+        index_server = oras.defaults.registry.index_server
+        for key in sorted(keys, key=lambda key: key != index_server):
+            if self._load_creds_store_auth(key):
                 return
 
     def set_token_auth(self, token: str):
