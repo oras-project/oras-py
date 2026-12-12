@@ -627,16 +627,16 @@ here is asking for the default.
 
 ```python
 import oras.client
-client = oras.client.OrasClient(auth_backend="token")
-client.login(password="myuser", username="myuser", insecure=True)
+client = oras.client.OrasClient(auth_backend="token", insecure=True)
+client.login(password="myuser", username="myuser")
 ```
 
 If you wanted to always maintain the basic auth you might do:
 
 ```python
 import oras.client
-client = oras.client.OrasClient(auth_backend="basic")
-client.login(password="myuser", username="myuser", insecure=True)
+client = oras.client.OrasClient(auth_backend="basic", insecure=True)
+client.login(password="myuser", username="myuser")
 ```
 
 Here is a very basic example of logging in and out of a registry using the default (basic)
