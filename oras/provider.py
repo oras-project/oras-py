@@ -792,15 +792,15 @@ class Registry:
                         f"Blob {blob} is not in the present working directory context."
                     )
 
-            # Save directory or blob name before compressing
+            # Save directory or blob name, and its annotations, before compressing
             blob_name = os.path.basename(blob)
+            annotations = annotset.get_annotations(blob)
 
             # If it's a directory, we need to compress
             is_dir = os.path.isdir(blob)
             with temporary_archive(blob) if is_dir else nullcontext(blob) as blob:
                 # Create a new layer from the blob
                 layer = oras.oci.NewLayer(blob, is_dir=is_dir, media_type=media_type)
-                annotations = annotset.get_annotations(blob)
 
                 # Always strip blob_name of path separator
                 layer["annotations"] = {
