@@ -272,6 +272,46 @@ def test_push_quiet_suppresses_completion_message(tmp_path, monkeypatch):
     info.assert_not_called()
 
 
+@pytest.mark.parametrize("absolute_key", [False, True])
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_push_applies_annotation_file(tmp_path, monkeypatch, kind, absolute_key):
+    """
+    Layer annotations are looked up by the path the user pushes, also when that
+    path is a directory that is compressed first
+    """
+    client = oras.client.OrasClient()
+    source = tmp_path / "artifact"
+    if kind == "directory":
+        source.mkdir()
+        (source / "content.txt").write_text("content")
+    else:
+        source.write_text("content")
+
+    monkeypatch.chdir(tmp_path)
+    key = str(source) if absolute_key else source.name
+    annotation_file = tmp_path / "annotations.json"
+    annotation_file.write_text(json.dumps({key: {"flavor": "avocado"}}))
+
+    upload_manifest = Mock(return_value=Mock(status_code=201))
+    monkeypatch.setattr(client.auth, "load_configs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        client, "upload_blob", lambda *args, **kwargs: Mock(status_code=201)
+    )
+    monkeypatch.setattr(client, "upload_manifest", upload_manifest)
+
+    client.push(
+        target="localhost:5000/test/artifact:v1",
+        files=[source.name],
+        annotation_file=str(annotation_file),
+    )
+
+    manifest = upload_manifest.call_args.args[0]
+    assert manifest["layers"][0]["annotations"] == {
+        oras.defaults.annotation_title: "artifact",
+        "flavor": "avocado",
+    }
+
+
 @pytest.mark.with_auth(False)
 def test_annotated_registry_push(tmp_path, registry, credentials, target):
     """
