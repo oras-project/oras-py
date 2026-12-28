@@ -578,7 +578,9 @@ class Registry:
         :type container: oras.container.Container
         """
         blob_url = container.get_blob_url(layer["digest"])
-        response = self.do_request(f"{self.prefix}://{blob_url}", "HEAD")
+        response = self.do_request(
+            f"{self.prefix}://{blob_url}", "HEAD", headers=self.headers
+        )
         return response.status_code == 200
 
     def _get_location(
@@ -1007,11 +1009,13 @@ class Registry:
         :param stream: stream the responses
         :type stream: bool
         """
-        if headers is None:
-            headers = {}
+        headers = dict(headers) if headers is not None else {}
 
         # Make the request and return to calling function, but attempt to use auth token if previously obtained
-        if isinstance(self.auth, oras.auth.TokenAuth) and self.auth.token is not None:
+        used_cached_token = isinstance(self.auth, oras.auth.TokenAuth) and bool(
+            self.auth.token
+        )
+        if used_cached_token:
             headers.update(self.auth.get_auth_header())
         response = self.session.request(
             method,
@@ -1027,8 +1031,16 @@ class Registry:
         if response.status_code not in [401, 403]:
             return response
 
-        # Otherwise, authenticate the request and retry
-        headers, changed = self.auth.authenticate_request(response, headers)
+        # Otherwise, authenticate the request and retry.
+        # If a cached token was already sent and rejected, refresh it so a
+        # narrow-scope or expired token (e.g. pull-only from blob_exists) is
+        # replaced instead of reused.
+        if used_cached_token:
+            headers, changed = self.auth.authenticate_request(
+                response, headers, refresh=True
+            )
+        else:
+            headers, changed = self.auth.authenticate_request(response, headers)
         if not changed:
             raise ValueError("Cannot respond to request for authentication.")
         response = self.session.request(
@@ -1041,19 +1053,25 @@ class Registry:
             verify=self._tls_verify,
         )
 
-        # One retry if 403 denied (need new token?)
-        if response.status_code == 403:
+        # One retry if 401/403 denied after using an unrefreshed backend token
+        # (for example, an expired realm-cached token in EcrAuth).
+        if (
+            not used_cached_token
+            and response.status_code in [401, 403]
+            and isinstance(self.auth, oras.auth.TokenAuth)
+        ):
             headers, changed = self.auth.authenticate_request(
                 response, headers, refresh=True
             )
-            response = self.session.request(
-                method,
-                url,
-                data=data,
-                json=json,
-                headers=headers,
-                stream=stream,
-                verify=self._tls_verify,
-            )
+            if changed:
+                response = self.session.request(
+                    method,
+                    url,
+                    data=data,
+                    json=json,
+                    headers=headers,
+                    stream=stream,
+                    verify=self._tls_verify,
+                )
 
         return response

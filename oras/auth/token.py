@@ -58,14 +58,15 @@ class TokenAuth(AuthBackend):
         :type original: requests.Response
         """
         headers = headers or {}
-        if refresh:
-            self.token = None
         authHeaderRaw = original.headers.get("Www-Authenticate")
         if not authHeaderRaw:
             logger.debug(
                 "Www-Authenticate not found in original response, cannot authenticate."
             )
             return headers, False
+
+        if refresh:
+            self.token = None
 
         # If we have a token, set auth header (base64 encoded user/pass)
         if self.token:

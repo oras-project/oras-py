@@ -530,3 +530,277 @@ def test_get_manifest_non_json_response(monkeypatch, decode_error):
     # Names the request that failed and shows what came back instead.
     assert "registry.example/v2/repository/manifests/tag" in message
     assert "502 Bad Gateway" in message
+
+
+def _make_response(status_code, headers=None):
+    resp = Mock(spec=requests.Response)
+    resp.status_code = status_code
+    resp.headers = requests.structures.CaseInsensitiveDict(headers or {})
+    return resp
+
+
+def test_blob_exists_passes_registry_headers(monkeypatch):
+    """blob_exists forwards registry headers without mutating self.headers (#187)."""
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    client.set_header("X-Custom-Header", "test-value")
+    client.auth.set_token_auth("cached-token")
+
+    captured = {}
+
+    def fake_request(method, url, **kwargs):
+        captured["method"] = method
+        captured["url"] = url
+        captured["headers"] = dict(kwargs["headers"])
+        return _make_response(200)
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+    container = client.get_container("registry.example/repo:tag")
+
+    assert client.blob_exists({"digest": "sha256:abc"}, container) is True
+    assert captured["method"] == "HEAD"
+    assert captured["url"] == "http://registry.example/v2/repo/blobs/sha256:abc"
+    assert captured["headers"]["X-Custom-Header"] == "test-value"
+    assert captured["headers"]["Authorization"] == "Bearer cached-token"
+    assert "Authorization" not in client.headers
+
+
+@pytest.mark.parametrize("denied_status", [401, 403])
+def test_do_request_refreshes_cached_token_on_insufficient_scope(
+    monkeypatch, denied_status
+):
+    """A cached pull-only token from blob_exists is refreshed on 401/403 upload (#187)."""
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    client.auth.set_basic_auth("user", "pass")
+
+    token_scopes = []
+
+    def fake_token_get(url, headers=None, params=None, verify=True):
+        scope = (params or {}).get("scope")
+        token_scopes.append(scope)
+        resp = _make_response(200)
+        token = "pull-token" if scope == "repository:repo:pull" else "push-token"
+        resp.json.return_value = {"token": token}
+        return resp
+
+    # TokenAuth.request_token issues GET via self.session.get.
+    monkeypatch.setattr(client.auth.session, "get", fake_token_get)
+
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        auth = kwargs["headers"].get("Authorization")
+        calls.append((method, url, auth))
+        if method == "HEAD":
+            if auth != "Bearer pull-token":
+                return _make_response(
+                    401,
+                    {
+                        "Www-Authenticate": (
+                            'Bearer realm="https://auth.example/token",'
+                            'service="registry.example",'
+                            'scope="repository:repo:pull"'
+                        )
+                    },
+                )
+            return _make_response(404)
+
+        if auth != "Bearer push-token":
+            return _make_response(
+                denied_status,
+                {
+                    "Www-Authenticate": (
+                        'Bearer realm="https://auth.example/token",'
+                        'service="registry.example",'
+                        'scope="repository:repo:pull,push"'
+                    )
+                },
+            )
+        return _make_response(202)
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+
+    container = client.get_container("registry.example/repo:tag")
+    assert client.blob_exists({"digest": "sha256:abc"}, container) is False
+    assert client.auth.token == "pull-token"
+
+    upload_resp = client.do_request(
+        "http://registry.example/v2/repo/blobs/uploads/", "POST"
+    )
+    assert upload_resp.status_code == 202
+    assert client.auth.token == "push-token"
+    assert token_scopes == ["repository:repo:pull", "repository:repo:pull,push"]
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert post_calls == [
+        ("POST", "http://registry.example/v2/repo/blobs/uploads/", "Bearer pull-token"),
+        ("POST", "http://registry.example/v2/repo/blobs/uploads/", "Bearer push-token"),
+    ]
+
+
+@pytest.mark.parametrize("denied_status", [401, 403])
+def test_do_request_does_not_repeat_refresh_when_still_unauthorized(
+    monkeypatch, denied_status
+):
+    """If a refreshed token is still rejected, return the response without looping."""
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    client.auth.set_token_auth("stale-token")
+
+    refresh_calls = []
+
+    def fake_authenticate(original, headers, refresh=False):
+        refresh_calls.append(refresh)
+        updated = dict(headers)
+        updated["Authorization"] = "Bearer fresh-token"
+        client.auth.token = "fresh-token"
+        return updated, True
+
+    monkeypatch.setattr(client.auth, "authenticate_request", fake_authenticate)
+
+    request_auths = []
+
+    def fake_request(method, url, **kwargs):
+        request_auths.append(kwargs["headers"].get("Authorization"))
+        return _make_response(
+            denied_status,
+            {
+                "Www-Authenticate": (
+                    'Bearer realm="https://auth.example/token",'
+                    'service="registry.example"'
+                )
+            },
+        )
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+
+    resp = client.do_request("http://registry.example/v2/repo/blobs/uploads/", "POST")
+    assert resp.status_code == denied_status
+    assert refresh_calls == [True]
+    assert request_auths == ["Bearer stale-token", "Bearer fresh-token"]
+
+
+@pytest.mark.parametrize("denied_status", [401, 403])
+def test_do_request_cached_token_without_challenge_preserves_token(
+    monkeypatch, denied_status
+):
+    """A 401/403 without Www-Authenticate raises ValueError without clearing a cached token."""
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    client.auth.set_token_auth("cached-token")
+
+    request_count = 0
+
+    def fake_request(method, url, **kwargs):
+        nonlocal request_count
+        request_count += 1
+        return _make_response(denied_status)
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+
+    with pytest.raises(
+        ValueError, match="Cannot respond to request for authentication"
+    ):
+        # Call the unwrapped method so @decorator.retry does not sleep across retries.
+        client.do_request.__wrapped__(
+            client, "http://registry.example/v2/repo/blobs/uploads/", "POST"
+        )
+
+    assert request_count == 1
+    assert client.auth.token == "cached-token"
+
+
+@pytest.mark.parametrize("second_status", [401, 403])
+def test_do_request_refreshes_backend_cached_token_on_401_and_403(
+    monkeypatch, second_status
+):
+    """TokenAuth backends that cache tokens outside self.token still refresh on 401/403."""
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+    assert client.auth.token is None
+
+    refresh_flags = []
+
+    def fake_authenticate(original, headers, refresh=False):
+        refresh_flags.append(refresh)
+        updated = dict(headers)
+        updated["Authorization"] = (
+            "Bearer refreshed-token" if refresh else "Bearer stale-backend-token"
+        )
+        return updated, True
+
+    monkeypatch.setattr(client.auth, "authenticate_request", fake_authenticate)
+
+    request_auths = []
+
+    def fake_request(method, url, **kwargs):
+        auth = kwargs["headers"].get("Authorization")
+        request_auths.append(auth)
+        if auth is None:
+            status = 401
+        elif auth == "Bearer stale-backend-token":
+            status = second_status
+        else:
+            status = 200
+        return _make_response(
+            status, {"Www-Authenticate": 'Bearer realm="https://auth.example/token"'}
+        )
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+
+    resp = client.do_request("http://registry.example/v2/repo/manifests/tag", "GET")
+    assert resp.status_code == 200
+    assert refresh_flags == [False, True]
+    assert request_auths == [
+        None,
+        "Bearer stale-backend-token",
+        "Bearer refreshed-token",
+    ]
+
+
+@pytest.mark.parametrize("denied_status", [401, 403])
+def test_do_request_skips_third_request_when_refresh_fails(monkeypatch, denied_status):
+    """When refresh authenticate_request returns changed=False, do not issue a third request."""
+    client = oras.provider.Registry(hostname="registry.example", insecure=True)
+
+    def fake_authenticate(original, headers, refresh=False):
+        if not refresh:
+            updated = dict(headers)
+            updated["Authorization"] = "Bearer stale-backend-token"
+            return updated, True
+        return headers, False
+
+    monkeypatch.setattr(client.auth, "authenticate_request", fake_authenticate)
+
+    request_count = 0
+
+    def fake_request(method, url, **kwargs):
+        nonlocal request_count
+        request_count += 1
+        return _make_response(
+            denied_status,
+            {"Www-Authenticate": 'Bearer realm="https://auth.example/token"'},
+        )
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+
+    resp = client.do_request("http://registry.example/v2/repo/manifests/tag", "GET")
+    assert resp.status_code == denied_status
+    assert request_count == 2
+
+
+@pytest.mark.parametrize("denied_status", [401, 403])
+def test_do_request_basic_auth_does_not_retry_third_time(monkeypatch, denied_status):
+    """BasicAuth does not issue a redundant third request when retry is still denied."""
+    client = oras.provider.Registry(
+        hostname="registry.example", insecure=True, auth_backend="basic"
+    )
+    client.auth.set_basic_auth("user", "wrong-pass")
+
+    request_count = 0
+
+    def fake_request(method, url, **kwargs):
+        nonlocal request_count
+        request_count += 1
+        return _make_response(denied_status)
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+
+    resp = client.do_request("http://registry.example/v2/repo/manifests/tag", "GET")
+    assert resp.status_code == denied_status
+    assert request_count == 2
