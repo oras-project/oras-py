@@ -133,14 +133,16 @@ class Registry:
                 deleted.append(tag)
         return deleted
 
-    def logout(self, hostname: str):
+    def logout(self, hostname: str, config_path: Optional[str] = None):
         """
-        If auths are loaded, remove a hostname.
+        Remove a hostname from loaded auths and the selected Docker config.
 
         :param hostname: the registry hostname to remove
         :type hostname: str
+        :param config_path: custom Docker config path, defaults to Docker config
+        :type config_path: Optional[str]
         """
-        self.auth.logout(hostname)
+        self.auth.logout(hostname, config_path=config_path)
 
     def login(
         self,

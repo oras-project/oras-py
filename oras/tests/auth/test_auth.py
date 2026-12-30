@@ -1,13 +1,17 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import boto3
+import pytest
 
 import oras.auth.utils as auth_utils
+import oras.client
 import oras.utils
 from oras.auth.basic import BasicAuth
 from oras.auth.ecr import EcrAuth
 from oras.auth.token import TokenAuth
+from oras.logger import logger
 
 
 class DummyResponse:
@@ -142,3 +146,104 @@ def test_logout_without_loaded_configs_still_updates_docker_config(
     BasicAuth().logout("localhost:5000")
 
     assert json.loads(config_path.read_text())["auths"] == {}
+
+
+def test_logout_explicit_config_leaves_default_untouched(tmp_path, monkeypatch):
+    default_path = tmp_path / "default.json"
+    custom_path = tmp_path / "custom.json"
+    default_contents = json.dumps({"auths": {"localhost:5000": {"auth": "default"}}})
+    default_path.write_text(default_contents)
+    custom_path.write_text(
+        json.dumps(
+            {
+                "auths": {
+                    "localhost:5000": {"auth": "custom"},
+                    "127.0.0.1:5000": {"auth": "alias"},
+                    "other.example.com": {"auth": "other"},
+                }
+            }
+        )
+    )
+    find_default = Mock(return_value=str(default_path))
+    monkeypatch.setattr(oras.utils, "find_docker_config", find_default)
+
+    client = oras.client.OrasClient(auth_backend="basic")
+    client.logout("localhost:5000", config_path=str(custom_path))
+
+    assert default_path.read_text() == default_contents
+    find_default.assert_not_called()
+    assert json.loads(custom_path.read_text())["auths"] == {
+        "other.example.com": {"auth": "other"}
+    }
+
+
+def test_logout_missing_explicit_config_does_not_use_default(tmp_path, monkeypatch):
+    default_path = tmp_path / "default.json"
+    default_contents = json.dumps({"auths": {"localhost:5000": {"auth": "default"}}})
+    default_path.write_text(default_contents)
+    find_default = Mock(return_value=str(default_path))
+    monkeypatch.setattr(oras.utils, "find_docker_config", find_default)
+
+    missing_path = tmp_path / "missing.json"
+    BasicAuth().logout("localhost:5000", config_path=str(missing_path))
+
+    assert default_path.read_text() == default_contents
+    assert not missing_path.exists()
+    find_default.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "store_config",
+    [
+        {"credsStore": "test-store"},
+        {"credHelpers": {"localhost:5000": "test-helper"}},
+        {"credHelpers": {"127.0.0.1:5000": "test-helper"}},
+    ],
+)
+@pytest.mark.parametrize("with_inline_auth", [False, True])
+@pytest.mark.parametrize("explicit_config", [False, True])
+def test_logout_warns_when_external_credentials_are_not_removed(
+    tmp_path, monkeypatch, store_config, with_inline_auth, explicit_config
+):
+    config_path = tmp_path / "config.json"
+    auths = {"localhost:5000": {"auth": "synthetic"}} if with_inline_auth else {}
+    config_path.write_text(json.dumps({"auths": auths, **store_config}))
+    warning, info = Mock(), Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    monkeypatch.setattr(logger, "info", info)
+    # The credential helper must not be invoked as part of this limited fix.
+    helper = Mock(side_effect=AssertionError("unexpected credential helper call"))
+    monkeypatch.setattr("oras.auth.base.subprocess.run", helper)
+    find_default = Mock(return_value=str(config_path))
+    monkeypatch.setattr(oras.utils, "find_docker_config", find_default)
+    auth = BasicAuth()
+    auth._auth_config = {"auths": auths.copy()}
+    if explicit_config:
+        auth.logout("localhost:5000", config_path=str(config_path))
+        find_default.assert_not_called()
+    else:
+        auth.logout("localhost:5000")
+        find_default.assert_called_once()
+
+    warning.assert_called_once()
+    assert "credential" in warning.call_args[0][0].lower()
+    assert "localhost:5000" in warning.call_args[0][0]
+    info.assert_not_called()
+    helper.assert_not_called()
+    assert json.loads(config_path.read_text()) == {"auths": {}, **store_config}
+
+
+def test_logout_unrelated_helper_does_not_block_success(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    helpers = {"other.example.com": "test-helper"}
+    config_path.write_text(
+        json.dumps({"auths": {"localhost:5000": {"auth": "x"}}, "credHelpers": helpers})
+    )
+    warning, info = Mock(), Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    monkeypatch.setattr(logger, "info", info)
+    BasicAuth().logout("localhost:5000", config_path=str(config_path))
+
+    assert json.loads(config_path.read_text()) == {"auths": {}, "credHelpers": helpers}
+    warning.assert_not_called()
+    info.assert_called_once_with("You have successfully logged out of localhost:5000")
