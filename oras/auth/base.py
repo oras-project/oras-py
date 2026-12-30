@@ -3,8 +3,9 @@ __copyright__ = "Copyright The ORAS Authors."
 __license__ = "Apache-2.0"
 
 import json
+import os
 import subprocess
-from typing import Optional
+from typing import Optional, Tuple
 
 import requests
 
@@ -41,25 +42,68 @@ class AuthBackend:
             return name
         return oras.container.Container(name, registry=self.hostname)
 
-    def logout(self, hostname: str):
+    def logout(self, hostname: str, config_path: Optional[str] = None):
         """
-        If auths are loaded, remove a hostname.
+        Remove a hostname from loaded auths and the selected Docker config.
 
         :param hostname: the registry hostname to remove
         :type hostname: str
+        :param config_path: custom Docker config path, defaults to Docker config
+        :type config_path: Optional[str]
         """
         self._logout()
-        if not self._auth_config or not self._auth_config.get("auths"):
-            logger.info(f"You are not logged in to {hostname}")
-            return
-
+        logged_out = False
+        auths = (self._auth_config or {}).get("auths") or {}
         for host in oras.utils.iter_localhosts(hostname):
-            auths = self._auth_config.get("auths", {})
             if host in auths:
                 del auths[host]
-                logger.info(f"You have successfully logged out of {hostname}")
-                return
-        logger.info(f"You are not logged in to {hostname}")
+                logged_out = True
+                break
+
+        removed, uses_helper = self._remove_from_docker_config(hostname, config_path)
+        logged_out = logged_out or removed
+
+        if uses_helper:
+            logger.warning(
+                f"Credentials for {hostname} may remain in the Docker credential "
+                "store or helper; logout does not remove external credentials."
+            )
+        elif logged_out:
+            logger.info(f"You have successfully logged out of {hostname}")
+        else:
+            logger.info(f"You are not logged in to {hostname}")
+
+    def _remove_from_docker_config(
+        self, hostname: str, config_path: Optional[str] = None
+    ) -> Tuple[bool, bool]:
+        """
+        Remove inline credentials from the selected Docker config.
+
+        Return whether an entry was removed and whether an external credential
+        store or helper may still hold the registry's credentials.
+
+        :param hostname: the registry hostname to remove
+        :type hostname: str
+        :param config_path: custom Docker config path, defaults to Docker config
+        :type config_path: Optional[str]
+        """
+        if config_path is None:
+            config_path = oras.utils.find_docker_config()
+        if not config_path or not os.path.isfile(config_path):
+            return False, False
+        cfg = oras.utils.read_json(config_path)
+        auths = cfg.get("auths") or {}
+        helpers = cfg.get("credHelpers") or {}
+        uses_helper = bool(cfg.get("credsStore"))
+        removed = False
+        for host in oras.utils.iter_localhosts(hostname):
+            uses_helper = uses_helper or bool(helpers.get(host))
+            if host in auths:
+                del auths[host]
+                removed = True
+        if removed:
+            oras.utils.write_json(cfg, config_path)
+        return removed, uses_helper
 
     def _logout(self):
         pass

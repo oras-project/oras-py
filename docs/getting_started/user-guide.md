@@ -659,6 +659,12 @@ And logout!
 client.logout("localhost:5000")
 ```
 
+If `login()` used a custom `config_path`, specify that same path in
+`logout(hostname, config_path=...)`. Without an explicit path, logout removes
+inline credentials from the default Docker config. If the selected config
+uses a credential store or helper for the registry, a warning is logged
+because external credentials are not removed.
+
 </details>
 
 ### Debugging
