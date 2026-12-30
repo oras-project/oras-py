@@ -15,6 +15,8 @@ The versions coincide with releases on pip. Only major versions will be released
 
 ## [0.0.x](https://github.com/oras-project/oras-py/tree/main) (0.0.x)
  - persist `logout()` in the selected Docker config, support an explicit `config_path`, and warn about external credential stores, closes issue [248](https://github.com/oras-project/oras-py/issues/248) (0.2.45)
+ - raise an informative error instead of a raw `JSONDecodeError` when `get_manifest()` receives a non-JSON response, closes issue [223](https://github.com/oras-project/oras-py/issues/223) (0.2.45)
+ - clean up temporary directory archives after push and pull, including failed transfers (0.2.44)
  - make `username` and `password` optional in `login()` so the interactive prompts can be used, hide password entry and reject empty usernames, closes issue [235](https://github.com/oras-project/oras-py/issues/235) (0.2.44)
  - route push completion output through the logger and support the documented `quiet` option, closes issue [229](https://github.com/oras-project/oras-py/issues/229) (0.2.43)
  - add Layout `copy` for pull_from_registry capability (0.2.42)
